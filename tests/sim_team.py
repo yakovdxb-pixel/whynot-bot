@@ -44,6 +44,8 @@ TEAM = [  # telegram id, name, role
     (1009, "Жасур", "driver"),
 ]
 TG = {n: t for t, n, _ in TEAM}
+UNAME = {"Баходир": "bahodir", "Абдуллох": "abdulloh", "Асадбек": "asadbek", "Жасур": "jasur", "Малика": "malika"}
+PINS = []
 NAMES.update({t: n for t, n, _ in TEAM})
 
 
@@ -73,6 +75,9 @@ class RecBot(ExtBot):
         if endpoint == "deleteMessage":
             LOG.append((int(data["chat_id"]), "🗑", f"удалено сообщение {data['message_id']}", None))
             DELETED.add((int(data["chat_id"]), int(data["message_id"])))
+            return True
+        if endpoint == "pinChatMessage":
+            PINS.append((int(data["chat_id"]), int(data["message_id"])))
             return True
         if endpoint == "answerCallbackQuery":
             if data.get("text"):
@@ -117,7 +122,8 @@ def user(name):
     return {"id": TG[name], "is_bot": False, "first_name": name}
 
 
-def msg(name, chat=None, text=None, photo=None, video=None, size=0, reply_to=None, thread=None, album=None, anon=False):
+def msg(name, chat=None, text=None, photo=None, video=None, size=0, reply_to=None, thread=None, album=None, anon=False,
+        entities=None, caption=None):
     chat = chat or TG[name]
     m = {"message_id": next(_mid), "date": int(time.time()),
          "from": ({"id": bot.ANON_ADMIN_ID, "is_bot": True, "first_name": "Group"} if anon else user(name)),
@@ -129,8 +135,24 @@ def msg(name, chat=None, text=None, photo=None, video=None, size=0, reply_to=Non
         m["message_thread_id"] = thread; m["is_topic_message"] = True
     if text is not None:
         m["text"] = text
+        ents = list(entities or [])
         if text.startswith("/"):
-            m["entities"] = [{"type": "bot_command", "offset": 0, "length": len(text.split()[0])}]
+            ents.append({"type": "bot_command", "offset": 0, "length": len(text.split()[0])})
+        i = 0
+        while True:      # @mentions, as Telegram marks them (UTF-16 offsets = len for BMP text)
+            i = text.find("@", i)
+            if i < 0:
+                break
+            j = i + 1
+            while j < len(text) and (text[j].isalnum() or text[j] == "_"):
+                j += 1
+            if j > i + 1:
+                ents.append({"type": "mention", "offset": i, "length": j - i})
+            i = j
+        if ents:
+            m["entities"] = ents
+    if caption is not None:
+        m["caption"] = caption
     if photo:
         m["photo"] = [{"file_id": photo, "file_unique_id": photo, "width": 1, "height": 1, "file_size": size or 1000}]
     if video:
@@ -198,7 +220,7 @@ async def seed():
             await s.execute(text(f"TRUNCATE {t} RESTART IDENTITY CASCADE"))
         ids = {}
         for t, n, r in TEAM:
-            u = User(telegram_id=t, full_name=n, role=r, is_active=True)
+            u = User(telegram_id=t, full_name=n, role=r, is_active=True, username=UNAME.get(n))
             s.add(u); await s.flush(); ids[n] = u.id
         c = Client(name="Plum", am_id=ids["Малика"]); s.add(c); await s.flush()
         p = Project(client_id=c.id, name="Plum", am_id=ids["Малика"], is_active=True); s.add(p); await s.flush()
@@ -401,6 +423,120 @@ async def main():
     await bot.pg_overdue_job(ctx)
     check(any(c == TG["Абдуллох"] and "Просрочена" in tx for c, k, tx, _ in LOG[n0:]), "В 9:05 — уходит")
     bot._tk_now = real
+
+    # ── 8. /task from a message (ТЗ-3 №5) ────────────────────────
+    from db.models import Task as _T, ShootSession, ShootParticipant, Announcement
+    src = await send(app, "Малика", chat=GROUP, thread=THREAD, text="Нужен тизер на 15 сек для Plum https://example.com/brief",
+                     entities=[{"type": "url", "offset": 31, "length": 25}])
+    await send(app, "Баходир", chat=GROUP, thread=THREAD, text="/task @bahodir завтра 13-00", reply_to=src)
+    check("Ставить задачи через /task может AM" in last(GROUP, "через /task").get("text"), "/task от исполнителя → отказ, только AM/директор/админ")
+    await send(app, "Малика", chat=GROUP, thread=THREAD, text="/task @bahodir завтра 13-00", reply_to=src)
+    card = last(GROUP, "Черновик задачи")
+    exp = (datetime.now(TK) + timedelta(days=1)).strftime("%d.%m") + " 13:00"
+    check("Баходир" in card["text"] and exp in card["text"] and "референсов: 1" in card["text"]
+          and labels(card) == ["✅ Создать", "✏️ В приложении", "✖ Отмена"],
+          f"/task @bahodir завтра 13-00 → черновик: Баходир, {exp}, ссылка в референсах, ✅ Создать / ✏️ В приложении / ✖ Отмена")
+    n_before = await count(_T)
+    await press(app, "Малика", card, "Создать")
+    check(await count(_T) == n_before + 1 and "Задача #" in SENT[(GROUP, card["message_id"])]["text"], "«✅ Создать» → задача создана, карточка обновилась")
+    dm = last(TG["Баходир"], "Нужен тизер")
+    check("Принял" in json.dumps(dm.get("reply_markup"), ensure_ascii=False), "Исполнителю — обычное уведомление с «✅ Принял / ⏰ Не успею»")
+    soon = (datetime.now(TK) + timedelta(minutes=20)).strftime("%H:%M")
+    await send(app, "Малика", chat=GROUP, thread=THREAD, text=f"/task Абдуллох сегодня {soon}", reply_to=src)
+    check(soon < datetime.now(TK).strftime("%H:%M")      # 23:4x: «сегодня 00:0x» is tomorrow — nothing to check
+          or any(c == GROUP and "не раньше чем через час" in tx for c, k, tx, _ in LOG[-3:]),
+          "Срок меньше чем через час → отказ")
+    await send(app, "Малика", chat=GROUP, thread=THREAD, text="/task Абдуллох dushanba 10:00", reply_to=src)
+    c2 = last(GROUP, "Черновик задачи")
+    check("Абдуллох" in c2["text"], "Имя без @ и день недели по-узбекски (dushanba) понимаются")
+    await press(app, "Малика", c2, "Отмена")
+    check((GROUP, c2["message_id"]) in DELETED, "«✖ Отмена» → черновик удалён")
+
+    # ── 9. /shoot from a message (ТЗ-3 №6) ───────────────────────
+    s_src = await send(app, "Малика", chat=GROUP, thread=THREAD, text="Съёмка подкаста в студии, свет свой")
+    await send(app, "Малика", chat=GROUP, thread=THREAD, text="/shoot пятница 11:00 @abdulloh @jasur", reply_to=s_src)
+    sd = last(GROUP, "Черновик съёмки")
+    check("Абдуллох" in sd["text"] and "Жасур" in sd["text"] and "11:00" in sd["text"], "/shoot пятница 11:00 @… → черновик съёмки")
+    await press(app, "Малика", sd, "Создать")
+    sc = SENT[(GROUP, sd["message_id"])]
+    check("Съёмка запланирована" in sc["text"] and labels(sc) == ["🕘 Перенести", "✖ Отменить"], "Создана; на сообщении «🕘 Перенести / ✖ Отменить»")
+    inv = last(TG["Абдуллох"], "Подтверди, что увидел")
+    check("Принял" in json.dumps(inv.get("reply_markup"), ensure_ascii=False), "Участникам — «✅ Принял / ❌ Не смогу»")
+    await press(app, "Абдуллох", inv, "Принял")
+    await press(app, "Малика", sc, "Перенести")
+    ask = last(GROUP, "На когда переносим")
+    await send(app, "Малика", chat=GROUP, thread=THREAD, text="суббота 15-00", reply_to=ask)
+    async with AsyncSessionLocal() as s_:
+        sh = (await s_.execute(__import__("sqlalchemy").select(ShootSession).order_by(ShootSession.id.desc()))).scalars().first()
+        resp = (await s_.execute(__import__("sqlalchemy").select(ShootParticipant.response).where(ShootParticipant.shoot_id == sh.id))).scalars().all()
+    check(sh.shoot_at.astimezone(TK).strftime("%H:%M") == "15:00" and all(r is None for r in resp)
+          and "перенесена" in last(TG["Абдуллох"], "перенесена").get("text"),
+          "«🕘 Перенести» → новое время, все подтверждают заново, участникам «Съёмка перенесена»")
+    sc = SENT[(GROUP, sd["message_id"])]
+    await press(app, "Малика", sc, "Отменить")
+    async with AsyncSessionLocal() as s_:
+        st = (await s_.execute(__import__("sqlalchemy").select(ShootSession.status).where(ShootSession.id == sh.id))).scalar_one()
+    check(st == "cancelled" and "отменена" in last(TG["Жасур"], "отменена").get("text"), "«✖ Отменить» → отменена, участникам уведомление")
+
+    # ── 10. /announce (ТЗ-3 №1) ──────────────────────────────────
+    await send(app, "Абдуллох", text="/announce")
+    check("админ или директор" in last(TG["Абдуллох"], "админ или директор").get("text"), "/announce не от админа/директора → отказ")
+    await send(app, "Дилшод", text="/announce")
+    await send(app, "Дилшод", text="WHYNOT APP 2.0 — важное", entities=[{"type": "bold", "offset": 0, "length": 14}])
+    prev = last(TG["Дилшод"], "WHYNOT APP")
+    check("<b>WHYNOT APP 2.0</b>" in prev["text"], "Предпросмотр сохраняет форматирование (жирный)")
+    panel = last(TG["Дилшод"], "Куда и когда")
+    lb = labels(panel)
+    check(any("General" in l for l in lb) and any("Plum" in l for l in lb) and any("Закрепить" in l for l in lb)
+          and any("Когда" in l for l in lb) and "✅ Отправить" in lb, "Кнопки: General + темы, «📌 Закрепить», «🕘 Когда», «✅ Отправить»")
+    await press(app, "Дилшод", panel, "Закрепить: нет")
+    await press(app, "Дилшод", SENT[(TG["Дилшод"], panel["message_id"])], "Отправить")
+    posted = last(GROUP, "WHYNOT APP")
+    check("message_thread_id" not in posted and (GROUP, posted["message_id"]) in PINS,
+          "Отправлено в General (без thread_id) и закреплено")
+    # scheduled: survives a restart because it is in the table
+    await send(app, "Дилшод", text="/announce")
+    await send(app, "Дилшод", text="Завтра планёрка в 10:00")
+    panel = last(TG["Дилшод"], "Куда и когда")
+    await press(app, "Дилшод", panel, "Plum")
+    await press(app, "Дилшод", SENT[(TG["Дилшод"], panel["message_id"])], "Когда")
+    await send(app, "Дилшод", text="завтра 09:00")
+    panel = last(TG["Дилшод"], "Куда и когда")
+    await press(app, "Дилшод", panel, "Отправить")
+    check("Запланировано" in last(TG["Дилшод"], "Запланировано").get("text"), "Отложенное: «🕘 Запланировано на … → тема»")
+    async with AsyncSessionLocal() as s_:
+        await s_.execute(sa_update(Announcement).where(Announcement.status == "scheduled").values(
+            send_at=datetime.now(timezone.utc) - timedelta(minutes=1)))
+        await s_.commit()
+    await bot.announcements_job(ctx)          # = the job after a redeploy
+    pl = last(GROUP, "планёрка")
+    check(pl.get("message_thread_id") == THREAD, "Наступило время → бот отправил в тему Plum (из таблицы, переживёт передеплой)")
+
+    # ── 11. reminders (ТЗ-3 №7) ──────────────────────────────────
+    async with AsyncSessionLocal() as s_:
+        await s_.execute(sa_update(Task).where(Task.id == T["podcast_edit"]).values(
+            status="pending", deadline=datetime.now(timezone.utc) + timedelta(minutes=100), remind_notified_at=None))
+        await s_.commit()
+    bot._tk_now = lambda: real().replace(hour=12)
+    await bot.pg_overdue_job(ctx)
+    rm = last(TG["Абдуллох"], "ещё не в работе")
+    check("▶ В работу" in json.dumps(rm.get("reply_markup"), ensure_ascii=False), "Не в работе, до дедлайна < 2 ч → «Начни: ▶ В работу»")
+    await press(app, "Абдуллох", rm, "В работу")
+    check((await db_task(T["podcast_edit"])).status == "in_progress", "«▶ В работу» → задача в работе")
+    # version waiting > 4 working hours → AM, with a link, once a day
+    async with AsyncSessionLocal() as s_:
+        await s_.execute(sa_update(Task).where(Task.id == T["akfa"]).values(
+            submitted_at=datetime.now(timezone.utc) - timedelta(days=2), review_chat_id=GROUP, review_msg_id=4242, review_nudged_at=None))
+        await s_.commit()
+    n0 = len(LOG); await bot.pg_overdue_job(ctx)
+    am = [tx for c, k, tx, _ in LOG[n0:] if c == TG["Отабек"] and "Ждут твоей проверки" in tx]
+    check(len(am) == 1 and "Баннер Akfa" in am[0] and "t.me/c/500/4242" in am[0], "Версия на проверке > 4 раб. ч → AM в личку со ссылкой")
+    n0 = len(LOG); await bot.pg_overdue_job(ctx)
+    check(not any(c == TG["Отабек"] and "Ждут твоей проверки" in tx for c, k, tx, _ in LOG[n0:]), "…не чаще раза в день")
+    check(all("Так AM видит" in tx for c, k, tx, _ in LOG if "ещё не подтвердил задачу" in tx), "В «подтверди задачу» — «Так AM видит… жми ⏰»")
+    bot._tk_now = real
+    check(round(bot._work_hours(datetime(2026, 10, 24, 20, 0, tzinfo=TK), datetime(2026, 10, 25, 10, 0, tzinfo=TK)), 1) == 2.0,
+          "Рабочие часы: 20:00 → 10:00 следующего дня = 2 ч (ночь не считается)")
 
     # ── transcript ───────────────────────────────────────────────
     who = {GROUP: "ГРУППА", **{t: f"личка · {n}" for t, n, _ in TEAM}}

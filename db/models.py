@@ -275,6 +275,10 @@ class Task(Base):
     accepted_at         = Column(DateTime(timezone=True))   # assignee confirmed they saw it
     accept_nudged_at    = Column(DateTime(timezone=True))   # 2 h without an answer: asked again
     accept_escalated_at = Column(DateTime(timezone=True))   # still nothing: the AM was told
+    # the group post of the latest version (for «на проверке давно» links) + that nudge
+    review_chat_id      = Column(BigInteger)
+    review_msg_id       = Column(BigInteger)
+    review_nudged_at    = Column(DateTime(timezone=True))
     overdue_reason   = Column(overdue_reason_enum)
     overdue_comment  = Column(Text)
     related_links    = Column(JSONB, default=list)
@@ -457,6 +461,30 @@ class TaskAssignee(Base):
     __table_args__ = (
         UniqueConstraint('task_id', 'user_id', name='uq_task_assignee'),
         Index('idx_task_assignee_user', 'user_id'),
+    )
+
+
+class Announcement(Base):
+    """/announce from the bot's private chat: a message the bot posts to a group topic,
+    now or later. Scheduled ones live here so a redeploy doesn't lose them."""
+    __tablename__ = 'announcements'
+
+    id         = Column(Integer, primary_key=True)
+    chat_id    = Column(BigInteger, nullable=False)
+    thread_id  = Column(Integer)                       # NULL = General
+    text_html  = Column(Text)
+    photo_id   = Column(Text)                          # optional picture (text_html = caption)
+    pin        = Column(Boolean, default=False)
+    send_at    = Column(DateTime(timezone=True))
+    status     = Column(Text, default='scheduled')     # scheduled | sent | cancelled | failed
+    error      = Column(Text)
+    message_id = Column(BigInteger)                    # once sent
+    created_by = Column(Integer, ForeignKey('users.id'))
+    created_at = Column(DateTime(timezone=True), server_default=text('NOW()'))
+    sent_at    = Column(DateTime(timezone=True))
+
+    __table_args__ = (
+        Index('idx_announcement_due', 'status', 'send_at'),
     )
 
 
@@ -668,6 +696,10 @@ _MIGRATIONS = [
     "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS accepted_at TIMESTAMPTZ",
     "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS accept_nudged_at TIMESTAMPTZ",
     "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS accept_escalated_at TIMESTAMPTZ",
+    # 2026-10 (ТЗ-3): link to the version under review + «давно на проверке» nudge
+    "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS review_chat_id BIGINT",
+    "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS review_msg_id BIGINT",
+    "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS review_nudged_at TIMESTAMPTZ",
 ]
 
 

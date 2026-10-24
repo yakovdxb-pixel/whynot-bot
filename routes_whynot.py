@@ -488,6 +488,20 @@ def _parse_dt(v):
 
 # ── helpers ─────────────────────────────────────────────────────
 
+MIN_LEAD = timedelta(hours=1)    # a deadline must leave at least an hour to work
+
+
+def _check_deadline(dt, old=None):
+    """422 if a new deadline is less than an hour away. An unchanged one (the edit form
+    re-sends it, to the minute) passes even if it is already in the past."""
+    if dt is None:
+        return dt
+    if old is not None and abs((dt - old).total_seconds()) < 60:
+        return old
+    if dt < _now() + MIN_LEAD:
+        raise HTTPException(422, "Срок должен быть не раньше чем через час")
+    return dt
+
 async def _names_for(session, ids) -> dict:
     ids = {i for i in ids if i}
     if not ids:
@@ -696,6 +710,8 @@ async def update_task(task_id: int, patch: TaskPatch, bg: BackgroundTasks,
             task.status = "done"
         if task.status == "done" and task.actual_completion is None:
             task.actual_completion = _now()
+        if task.status == "review" and status_changed:
+            task.submitted_at = _now()          # «Сдать» in the app: when it was handed in
 
     if patch.title is not None:
         task.title = _clean(patch.title) or task.title
@@ -707,7 +723,7 @@ async def update_task(task_id: int, patch: TaskPatch, bg: BackgroundTasks,
             raise HTTPException(422, f"priority must be one of {sorted(TASK_PRIORITIES)}")
         task.priority = p
     if patch.deadline is not None:
-        new_dl = _parse_dt(patch.deadline)
+        new_dl = _check_deadline(_parse_dt(patch.deadline), task.deadline)
         if new_dl != task.deadline:
             # a moved deadline gets a fresh «2 часа» reminder and overdue notice
             task.overdue_notified_at = None
@@ -1126,7 +1142,7 @@ async def create_content_job(content_id: int, kind: str, body: ContentJobCreate,
     uid = user["id"] or None
     aids = list(dict.fromkeys(
         body.assignee_ids or ([] if body.assignee_id is None else [body.assignee_id])))
-    due = _parse_dt(body.deadline)
+    due = _check_deadline(_parse_dt(body.deadline))
     topic = item.topic or f"контент #{item.id}"
     obj = Task(
         title=f"{CJOB_EMOJI[kind]} {CJOB_RU[kind]}: {topic}"[:120],
@@ -1891,7 +1907,7 @@ async def create_task(body: TaskCreate, bg: BackgroundTasks,
     aids = list(dict.fromkeys(body.assignee_ids or ([] if body.assignee_id is None else [body.assignee_id])))
     if not aids and uid:
         aids = [uid]
-    deadline = _parse_dt(body.deadline)
+    deadline = _check_deadline(_parse_dt(body.deadline))
     project_id = body.project_id
     if not project_id and body.client_id:
         project_id = (await session.execute(

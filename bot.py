@@ -384,6 +384,7 @@ async def file_choice_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.answer("Задача не найдена или уже закрыта", show_alert=True)
         return
     task, version = res
+    await _set_review_link(task.id, q.message.chat_id, q.message.message_id)
     await q.answer(f"Сдано: версия {version}")
     await q.edit_message_text(f"📤 Версия {version} · «{task.title}» — на проверке",
                               reply_markup=_review_kb(task.id))
@@ -1027,6 +1028,680 @@ async def _eta_answer(update, context, tid):
                          reply_markup=_submit_btn(tid, "📤 Сдать новую версию"))
 
 
+# ── «13:00 завтра @bahodir» → people + when (for /task and /shoot) ─────────────
+WEEKDAYS = {"понедельник": 0, "пн": 0, "dushanba": 0, "вторник": 1, "вт": 1, "seshanba": 1,
+            "среда": 2, "среду": 2, "ср": 2, "chorshanba": 2, "четверг": 3, "чт": 3, "payshanba": 3,
+            "пятница": 4, "пятницу": 4, "пт": 4, "juma": 4, "суббота": 5, "субботу": 5, "сб": 5, "shanba": 5,
+            "воскресенье": 6, "вс": 6, "yakshanba": 6}
+
+
+def _parse_when_words(words):
+    """Date/time words → Tashkent datetime or None. Understands 13:00, 13-00, 13.00 (time when
+    it can't be a date), 25.10, 25.10.2026, сегодня/завтра/послезавтра, bugun/ertaga/indinga,
+    weekdays in Russian and Uzbek. A date without time = 18:00; a time without date = today,
+    or tomorrow if it has already passed."""
+    from datetime import datetime as _dt
+    now = _tk_now()
+    day, hm = None, None
+    for raw in words:
+        w = raw.strip(",.;!").lower()
+        if w in ("сегодня", "bugun"):
+            day = now.date()
+        elif w in ("завтра", "ertaga"):
+            day = (now + timedelta(days=1)).date()
+        elif w in ("послезавтра", "indinga"):
+            day = (now + timedelta(days=2)).date()
+        elif w in WEEKDAYS:
+            ahead = (WEEKDAYS[w] - now.weekday()) % 7
+            day = (now + timedelta(days=ahead or 7)).date()
+        elif re.fullmatch(r"\d{1,2}[:\-]\d{2}", w):
+            h, mi = map(int, re.split(r"[:\-]", w))
+            if h < 24 and mi < 60:
+                hm = (h, mi)
+        elif re.fullmatch(r"\d{1,2}\.\d{1,2}(\.\d{2,4})?", w):
+            p = [int(x) for x in w.split(".")]
+            if len(p) == 2 and p[1] > 12 and p[0] < 24 and p[1] < 60:   # 13.30 = a time
+                hm = (p[0], p[1])
+                continue
+            y = (p[2] + 2000 if p[2] < 100 else p[2]) if len(p) == 3 else now.year
+            try:
+                day = _dt(y, p[1], p[0]).date()
+            except ValueError:
+                continue
+            if len(p) == 2 and (now.date() - day).days > 60:
+                day = day.replace(year=y + 1)
+    if not day and not hm:
+        return None
+    hm = hm or (18, 0)
+    if not day:
+        day = now.date() if hm > (now.hour, now.minute) else (now + timedelta(days=1)).date()
+    return _dt(day.year, day.month, day.day, hm[0], hm[1], tzinfo=_TASHKENT)
+
+
+async def _people_in(s, msg, words):
+    """@username / tapped name (text_mention) / plain first name → active users."""
+    from db.models import User
+    from sqlalchemy import select
+    people = (await s.execute(select(User).where(User.is_active.is_(True)))).scalars().all()
+    picked, unknown = [], []
+    for e in msg.entities or []:
+        if e.type == "text_mention" and e.user:
+            u = next((p for p in people if p.telegram_id == e.user.id), None)
+            (picked.append(u) if u else unknown.append(e.user.first_name))
+        elif e.type == "mention":
+            nick = msg.text[e.offset + 1:e.offset + e.length].lower()
+            u = next((p for p in people if (p.username or "").lower() == nick), None)
+            (picked.append(u) if u else unknown.append("@" + nick))
+    for w in words:
+        lw = w.strip(",.").lower()
+        if lw.startswith("@"):
+            continue
+        u = next((p for p in people if p.full_name and lw and (
+            p.full_name.lower() == lw or p.full_name.lower().split()[0] == lw)), None)
+        if u:
+            picked.append(u)
+    return list({u.id: u for u in picked}.values()), unknown, people
+
+
+def _src_text(src):
+    return (src.text or src.caption or "").strip()
+
+
+async def _src_refs(s, src, task_id=None, uid=None):
+    """The replied-to message's file and links → references of a new task. Returns count."""
+    from db.models import ReferenceItem
+    n = 0
+    f = src.photo[-1] if src.photo else (src.video or src.document)
+    if f and task_id:
+        kind = "photo" if src.photo else "video" if src.video else "document"
+        s.add(ReferenceItem(task_id=task_id, kind="file", tg_file_id=f.file_id,
+                            mime=getattr(f, "mime_type", None) or ("image/jpeg" if src.photo else None),
+                            file_name=getattr(f, "file_name", None) or {"photo": "фото", "video": "видео"}.get(kind, "файл"),
+                            tg_chat_id=src.chat_id, tg_message_id=src.message_id, added_by=uid))
+        n += 1
+    urls = []
+    for e in (src.entities or src.caption_entities or ()):
+        if e.type == "url":
+            urls.append(src.parse_entity(e) if src.text else src.parse_caption_entity(e))
+        elif e.type == "text_link" and e.url:
+            urls.append(e.url)
+    for u in dict.fromkeys(x for x in urls if x):
+        if task_id:
+            s.add(ReferenceItem(task_id=task_id, kind="link", url=u if "://" in u else "https://" + u, added_by=uid))
+        n += 1
+    return n
+
+
+# ── /task — a task from a message in a topic (AM / director / admin) ─────────────
+async def task_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg, chat = update.effective_message, update.effective_chat
+    if chat.type not in ("group", "supergroup"):
+        await msg.reply_text("/task пишут в теме проекта — ответом на сообщение, из которого сделать задачу.")
+        return
+    if _is_anonymous(msg, chat):
+        await _warn_anonymous(context, msg, chat)
+        return
+    if await _pg_role(update.effective_user.id) not in MANAGER_ROLES:
+        await msg.reply_text("Ставить задачи через /task может AM, директор или админ.")
+        return
+    src = msg.reply_to_message
+    if not src or src.forum_topic_created:
+        await msg.reply_text("Ответь командой на сообщение, из которого сделать задачу:\n"
+                             "/task @исполнитель завтра 13:00\n/task Баходир пятница 18-00")
+        return
+    words = (msg.text or "").split()[1:]
+    from db.models import AsyncSessionLocal, Project
+    from sqlalchemy import select
+    async with AsyncSessionLocal() as s:
+        pid = await _topic_project(s, chat.id, _thread_of(msg), bool(chat.is_forum))
+        if not pid:
+            await msg.reply_text("Эта тема не привязана к проекту — сначала /bind.")
+            return
+        proj = (await s.execute(select(Project.name).where(Project.id == pid))).scalar_one_or_none()
+        picked, unknown, people = await _people_in(s, msg, words)
+        refs = await _src_refs(s, src)
+    if unknown or not picked:
+        names = ", ".join(sorted({p.full_name.split()[0] for p in people if p.full_name and p.role not in MANAGER_ROLES}))
+        await msg.reply_text((f"Не нашёл: {', '.join(unknown)}. " if unknown else "")
+                             + f"Кому задача? Укажи @username или имя: {names}.")
+        return
+    dl = _parse_when_words(words)
+    if dl and dl < _tk_now() + timedelta(hours=1):
+        await msg.reply_text("Срок должен быть не раньше чем через час.")
+        return
+    text = _src_text(src)
+    kind = "Фото" if src.photo else "Видео" if src.video else "Файл" if src.document else "Задача"
+    title = (text.split("\n")[0][:120] if text else f"{kind} из темы ({_tk_now():%d.%m})")
+    draft = {"kind": "task", "project_id": pid, "project": proj, "title": title, "text": text or None,
+             "who": [u.id for u in picked], "who_names": [u.full_name for u in picked],
+             "deadline": dl.isoformat() if dl else None, "src_chat": src.chat_id, "src_mid": src.message_id,
+             "by": update.effective_user.id}
+    card = (f"📝 Черновик задачи\n«{title}»\n👤 {', '.join(draft['who_names'])}\n"
+            f"⏰ {dl:%d.%m %H:%M}" if dl else f"📝 Черновик задачи\n«{title}»\n👤 {', '.join(draft['who_names'])}\n⏰ без срока")
+    card += f"\n📁 {proj}" + (f"\n📎 референсов: {refs}" if refs else "")
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("✅ Создать", callback_data="dr_ok"),
+                                InlineKeyboardButton("✏️ В приложении", callback_data="dr_app")],
+                               [InlineKeyboardButton("✖ Отмена", callback_data="dr_no")]])
+    m = await src.reply_text(card, reply_markup=kb)
+    context.chat_data[f"draft_{m.message_id}"] = draft
+
+
+async def draft_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """✅ Создать / ✏️ В приложении / ✖ Отмена under a /task or /shoot draft."""
+    q = update.callback_query
+    action = q.data.split("_", 1)[1]
+    d = context.chat_data.get(f"draft_{q.message.message_id}")
+    if not d:
+        await q.answer("Черновик устарел — повтори команду", show_alert=True)
+        await q.edit_message_reply_markup(None)
+        return
+    if q.from_user.id != d["by"] and await _pg_role(q.from_user.id) not in MANAGER_ROLES:
+        await q.answer("Это решает тот, кто создал черновик", show_alert=True)
+        return
+    if action == "no":
+        context.chat_data.pop(f"draft_{q.message.message_id}", None)
+        await q.answer("Отменено")
+        try:
+            await q.message.delete()
+        except Exception:
+            await q.edit_message_text("✖ Отменено")
+        return
+    if action.startswith("proj"):      # /shoot in an unbound topic: project picked
+        d["project_id"] = int(action.split("_")[1])
+        await q.answer()
+        await q.edit_message_text(_shoot_card(d, await _project_name(d["project_id"])), reply_markup=_shoot_draft_kb())
+        return
+    context.chat_data.pop(f"draft_{q.message.message_id}", None)
+    if d["kind"] == "task":
+        tid = await _create_task_from_draft(context, d, q.message)
+        if not tid:
+            await q.answer("Не получилось создать", show_alert=True)
+            return
+        await q.answer("Задача создана ✅")
+        dl = (" · ⏰ " + _dt_fmt(d["deadline"])) if d["deadline"] else ""
+        await q.edit_message_text(f"📋 Задача #{tid}: «{d['title']}»\n👤 {', '.join(d['who_names'])}{dl}"
+                                  + ("\n✏️ Дополни в приложении" if action == "app" else ""))
+        if action == "app":
+            try:
+                await context.bot.send_message(q.from_user.id, f"✏️ Задача #{tid} «{d['title']}» создана — дополни её:",
+                                               reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(
+                                                   "📱 Открыть приложение", web_app=WebAppInfo(url=WEBAPP_URL))]]))
+            except Exception:
+                pass
+        return
+    if d["kind"] == "shoot":
+        if not d.get("project_id"):
+            await q.answer("Сначала выбери проект", show_alert=True)
+            context.chat_data[f"draft_{q.message.message_id}"] = d
+            return
+        sid = await _create_shoot_from_draft(context, d)
+        if not sid:
+            await q.answer("Не получилось создать", show_alert=True)
+            return
+        await q.answer("Съёмка создана ✅")
+        d["id"] = sid
+        await q.edit_message_text(_shoot_card(d, await _project_name(d["project_id"]), final=True),
+                                  reply_markup=_shoot_card_kb(sid))
+
+
+def _dt_fmt(iso):
+    from datetime import datetime as _dt
+    return _dt.fromisoformat(iso).astimezone(_TASHKENT).strftime("%d.%m %H:%M")
+
+
+async def _project_name(pid):
+    from db.models import AsyncSessionLocal, Project
+    from sqlalchemy import select
+    async with AsyncSessionLocal() as s:
+        return (await s.execute(select(Project.name).where(Project.id == pid))).scalar_one_or_none() if pid else None
+
+
+async def _create_task_from_draft(context, d, card_msg):
+    from db.models import AsyncSessionLocal, Task, TaskAssignee, User, Project, StatusEvent
+    from sqlalchemy import select
+    from datetime import datetime as _dt, timezone as _tz
+    try:
+        async with AsyncSessionLocal() as s:
+            creator = (await s.execute(select(User).where(User.telegram_id == d["by"]))).scalar_one_or_none()
+            client_id = (await s.execute(select(Project.client_id).where(Project.id == d["project_id"]))).scalar_one_or_none()
+            now = _dt.now(_tz.utc)
+            dl = _dt.fromisoformat(d["deadline"]) if d["deadline"] else None
+            t = Task(title=d["title"], description=d["text"], status="pending", type="general", priority="normal",
+                     project_id=d["project_id"], client_id=client_id, assignee_id=d["who"][0],
+                     created_by=creator.id if creator else None, deadline=dl, accept_asked_at=now)
+            s.add(t)
+            await s.flush()
+            for uid in d["who"]:
+                s.add(TaskAssignee(task_id=t.id, user_id=uid))
+            s.add(StatusEvent(entity="task", entity_id=t.id, status="pending", actor_id=creator.id if creator else None))
+            # the original message's file + links → references
+            src = card_msg.reply_to_message
+            if src:
+                await _src_refs(s, src, task_id=t.id, uid=creator.id if creator else None)
+            await s.commit()
+            when = f"⏰ {dl.astimezone(_TASHKENT):%d.%m %H:%M}" if dl else "⏰ без срока"
+            for tg in (await s.execute(select(User.telegram_id).where(
+                    User.id.in_(d["who"]), User.telegram_id.isnot(None)))).scalars().all():
+                if creator and tg == creator.telegram_id:
+                    continue
+                try:
+                    await context.bot.send_message(
+                        tg, f"📋 Тебе назначена задача: {t.title}\n{when} · 📁 {d['project']}\n\nПодтверди, что увидел 👇",
+                        reply_markup=_task_kb(t.id))
+                except Exception:
+                    pass
+            return t.id
+    except Exception as e:
+        logger.warning(f"_create_task_from_draft: {e}")
+        return None
+
+
+# ── /shoot — a shoot from a message (AM / director / admin) ──────────────────────
+def _shoot_draft_kb(projects=None):
+    rows = [[InlineKeyboardButton(n[:40], callback_data=f"dr_proj_{pid}")] for pid, n in (projects or [])]
+    rows.append([InlineKeyboardButton("✅ Создать", callback_data="dr_ok"),
+                 InlineKeyboardButton("✖ Отмена", callback_data="dr_no")])
+    return InlineKeyboardMarkup(rows)
+
+
+def _shoot_card_kb(sid):
+    return InlineKeyboardMarkup([[InlineKeyboardButton("🕘 Перенести", callback_data=f"shmv_{sid}"),
+                                  InlineKeyboardButton("✖ Отменить", callback_data=f"shcx_{sid}")]])
+
+
+def _shoot_card(d, proj, final=False):
+    head = "🎬 Съёмка запланирована" if final else "📝 Черновик съёмки"
+    return (f"{head}\n«{d['title']}»\n🕒 {_dt_fmt(d['at'])}\n👥 {', '.join(d['who_names'])}\n📁 {proj or 'выбери проект ниже'}"
+            + (f"\n⚠️ {d['clash']}" if d.get("clash") and not final else "")
+            + ("\nУчастники получили «Принял / Не смогу»." if final else ""))
+
+
+async def shoot_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg, chat = update.effective_message, update.effective_chat
+    if chat.type not in ("group", "supergroup"):
+        await msg.reply_text("/shoot пишут в теме проекта — ответом на сообщение о съёмке.")
+        return
+    if _is_anonymous(msg, chat):
+        await _warn_anonymous(context, msg, chat)
+        return
+    if await _pg_role(update.effective_user.id) not in MANAGER_ROLES:
+        await msg.reply_text("Ставить съёмки через /shoot может AM, директор или админ.")
+        return
+    src = msg.reply_to_message
+    if not src or src.forum_topic_created:
+        await msg.reply_text("Ответь командой на сообщение о съёмке:\n/shoot завтра 10:00 @оператор @водитель")
+        return
+    words = (msg.text or "").split()[1:]
+    at = _parse_when_words(words)
+    if not at:
+        await msg.reply_text("Не понял дату и время. Пример: /shoot пятница 10:00 @оператор")
+        return
+    if at < _tk_now() + timedelta(hours=1):
+        await msg.reply_text("Время съёмки должно быть не раньше чем через час.")
+        return
+    from db.models import AsyncSessionLocal, Project, ShootSession, ShootParticipant, User
+    from sqlalchemy import select
+    async with AsyncSessionLocal() as s:
+        pid = await _topic_project(s, chat.id, _thread_of(msg), bool(chat.is_forum))
+        picked, unknown, people = await _people_in(s, msg, words)
+        projects = [] if pid else [tuple(r) for r in (await s.execute(select(Project.id, Project.name).where(
+            Project.is_active.is_(True)).order_by(Project.name).limit(12))).all()]
+        clash = []
+        if picked:
+            for name, title, sat in (await s.execute(select(User.full_name, ShootSession.title, ShootSession.shoot_at)
+                    .join(ShootParticipant, ShootParticipant.shoot_id == ShootSession.id)
+                    .join(User, User.id == ShootParticipant.user_id)
+                    .where(ShootParticipant.user_id.in_([u.id for u in picked]), ShootSession.status != "cancelled",
+                           ShootSession.shoot_at > at - timedelta(hours=3), ShootSession.shoot_at < at + timedelta(hours=3)))).all():
+                clash.append(f"{name}: «{title}» {sat.astimezone(_TASHKENT):%d.%m %H:%M}")
+    if unknown or not picked:
+        names = ", ".join(sorted({p.full_name.split()[0] for p in people if p.full_name}))
+        await msg.reply_text((f"Не нашёл: {', '.join(unknown)}. " if unknown else "")
+                             + f"Кто на съёмке? Укажи @username или имя: {names}.")
+        return
+    text = _src_text(src)
+    d = {"kind": "shoot", "project_id": pid, "title": (text.split("\n")[0][:120] if text else "Съёмка"),
+         "text": text or None, "at": at.isoformat(), "who": [u.id for u in picked],
+         "who_names": [u.full_name for u in picked], "by": update.effective_user.id,
+         "clash": ("у команды уже есть съёмка рядом по времени: " + "; ".join(clash[:3])) if clash else None,
+         "chat_id": chat.id, "thread": _thread_of(msg)}
+    m = await src.reply_text(_shoot_card(d, await _project_name(pid)), reply_markup=_shoot_draft_kb(projects))
+    context.chat_data[f"draft_{m.message_id}"] = d
+
+
+async def _create_shoot_from_draft(context, d):
+    from db.models import AsyncSessionLocal, ShootSession, ShootParticipant, Project, User
+    from sqlalchemy import select
+    from datetime import datetime as _dt
+    import json as _json
+    try:
+        from routes_whynot import SHOOT_CHECKLIST
+    except Exception:
+        SHOOT_CHECKLIST = []
+    try:
+        async with AsyncSessionLocal() as s:
+            creator = (await s.execute(select(User).where(User.telegram_id == d["by"]))).scalar_one_or_none()
+            client_id = (await s.execute(select(Project.client_id).where(Project.id == d["project_id"]))).scalar_one_or_none()
+            sh = ShootSession(title=d["title"], shoot_at=_dt.fromisoformat(d["at"]), project_id=d["project_id"],
+                              client_id=client_id, notes=d["text"], status="planned",
+                              created_by=creator.id if creator else None,
+                              checklist=_json.dumps([{"t": t, "done": False} for t in SHOOT_CHECKLIST], ensure_ascii=False))
+            s.add(sh)
+            await s.flush()
+            for uid in d["who"]:
+                s.add(ShootParticipant(shoot_id=sh.id, user_id=uid))
+            await s.commit()
+            await _invite_crew(context, s, sh, d["who"], f"🎬 Съёмка: {sh.title}\n🕒 {_dt_fmt(d['at'])}")
+            return sh.id
+    except Exception as e:
+        logger.warning(f"_create_shoot_from_draft: {e}")
+        return None
+
+
+async def _invite_crew(context, s, sh, uids, text, skip_tg=None):
+    from db.models import ShootParticipant, User
+    from sqlalchemy import select, update as sa_update
+    await s.execute(sa_update(ShootParticipant).where(ShootParticipant.shoot_id == sh.id,
+                                                      ShootParticipant.user_id.in_(uids))
+                    .values(response=None, responded_at=None))
+    await s.commit()
+    for tg in (await s.execute(select(User.telegram_id).where(User.id.in_(uids), User.telegram_id.isnot(None)))).scalars().all():
+        try:
+            await context.bot.send_message(tg, text + "\n\nПодтверди, что увидел 👇", reply_markup=_shoot_kb(sh.id))
+        except Exception:
+            pass
+
+
+async def shoot_card_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """🕘 Перенести / ✖ Отменить on the shoot card in the topic."""
+    q = update.callback_query
+    action, sid = q.data.split("_")
+    sid = int(sid)
+    if await _pg_role(q.from_user.id) not in MANAGER_ROLES:
+        await q.answer("Переносить и отменять съёмку может AM, директор или админ", show_alert=True)
+        return
+    from db.models import AsyncSessionLocal, ShootSession, ShootParticipant, User
+    from sqlalchemy import select
+    async with AsyncSessionLocal() as s:
+        sh = (await s.execute(select(ShootSession).where(ShootSession.id == sid))).scalar_one_or_none()
+        if not sh or sh.status == "cancelled":
+            await q.answer("Съёмка уже отменена", show_alert=True)
+            await q.edit_message_reply_markup(None)
+            return
+        if action == "shcx":
+            sh.status = "cancelled"
+            await s.commit()
+            for tg in (await s.execute(select(User.telegram_id).join(ShootParticipant, ShootParticipant.user_id == User.id)
+                                       .where(ShootParticipant.shoot_id == sid, User.telegram_id.isnot(None)))).scalars().all():
+                try:
+                    await context.bot.send_message(tg, f"✖ Съёмка отменена: «{sh.title}» "
+                                                       f"({sh.shoot_at.astimezone(_TASHKENT):%d.%m %H:%M})")
+                except Exception:
+                    pass
+            await q.answer("Отменено")
+            await q.edit_message_text((q.message.text or "").replace("🎬 Съёмка запланирована", "✖ Съёмка отменена")
+                                      .split("\nУчастники")[0])
+            return
+    await q.answer()
+    ask = await q.message.reply_text("🕘 На когда переносим? Ответь на это сообщение: «завтра 11:00», «пятница 15-00», «28.10 10:00»",
+                                     reply_markup=ForceReply(selective=False, input_field_placeholder="завтра 11:00"))
+    context.chat_data[f"shmv_{ask.message_id}"] = {"sid": sid, "card": q.message.message_id}
+
+
+async def shoot_move_reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
+    if not msg or not msg.reply_to_message or not msg.text:
+        return
+    st = context.chat_data.get(f"shmv_{msg.reply_to_message.message_id}")
+    if not st or await _pg_role(update.effective_user.id) not in MANAGER_ROLES:
+        return
+    at = _parse_when_words(msg.text.split())
+    if not at:
+        await msg.reply_text("Не понял. Пример: завтра 11:00")
+        return
+    if at < _tk_now() + timedelta(hours=1):
+        await msg.reply_text("Время съёмки должно быть не раньше чем через час.")
+        return
+    context.chat_data.pop(f"shmv_{msg.reply_to_message.message_id}", None)
+    from db.models import AsyncSessionLocal, ShootSession, ShootParticipant
+    from sqlalchemy import select
+    async with AsyncSessionLocal() as s:
+        sh = (await s.execute(select(ShootSession).where(ShootSession.id == st["sid"]))).scalar_one_or_none()
+        if not sh:
+            return
+        sh.shoot_at = at
+        sh.reminded_at = None
+        await s.commit()
+        crew = list((await s.execute(select(ShootParticipant.user_id).where(ShootParticipant.shoot_id == sh.id))).scalars().all())
+        await _invite_crew(context, s, sh, crew, f"🔁 Съёмка перенесена: {sh.title}\n🕒 Теперь: {at:%d.%m %H:%M}")
+        title = sh.title
+    try:
+        await context.bot.edit_message_text(f"🎬 Съёмка перенесена\n«{title}»\n🕒 {at:%d.%m %H:%M}\nУчастники получили запрос подтвердить заново.",
+                                            chat_id=msg.chat_id, message_id=st["card"], reply_markup=_shoot_card_kb(st["sid"]))
+    except Exception:
+        pass
+    try:
+        await msg.reply_to_message.delete()
+    except Exception:
+        pass
+    await msg.reply_text(f"🔁 Перенесено на {at:%d.%m %H:%M}")
+
+
+# ── /announce — the bot posts an announcement (admin / director, private chat) ──
+ANN_ROLES = ("admin", "director")
+
+
+def _ann_kb(a, topics):
+    rows = []
+    for key, label in topics:
+        mark = "● " if a.get("target") == key else ""
+        rows.append([InlineKeyboardButton(f"{mark}{label}"[:60], callback_data=f"an_t_{key}")])
+    rows.append([InlineKeyboardButton(("📌 Закрепить: да" if a.get("pin") else "📌 Закрепить: нет"), callback_data="an_pin"),
+                 InlineKeyboardButton("🕘 Когда: " + (_dt_fmt(a["when"]) if a.get("when") else "сейчас"), callback_data="an_when")])
+    rows.append([InlineKeyboardButton("✅ Отправить", callback_data="an_go"),
+                 InlineKeyboardButton("✖ Отмена", callback_data="an_cancel")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def _ann_topics():
+    """[(«chat:thread», label)] — General of every bound chat + every bound topic."""
+    from db.models import AsyncSessionLocal, ProjectChat, Project
+    from sqlalchemy import select
+    async with AsyncSessionLocal() as s:
+        rows = (await s.execute(select(ProjectChat.chat_id, ProjectChat.thread_id, Project.name, ProjectChat.title)
+                                .join(Project, Project.id == ProjectChat.project_id, isouter=True)
+                                .order_by(ProjectChat.chat_id, Project.name))).all()
+    out, chats = [], {}
+    for chat_id, thread, pname, title in rows:
+        chats.setdefault(chat_id, title or "группа")
+    for chat_id, title in chats.items():
+        out.append((f"{chat_id}:0", f"💬 General · {title}"))
+    for chat_id, thread, pname, title in rows:
+        if thread:
+            out.append((f"{chat_id}:{thread}", f"# {pname or thread}"))
+    return out
+
+
+async def announce_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg, chat = update.effective_message, update.effective_chat
+    if chat.type != "private":
+        await msg.reply_text("/announce — в личке с ботом.")
+        return
+    if await _pg_role(update.effective_user.id) not in ANN_ROLES:
+        await msg.reply_text("Объявления от имени бота может отправлять админ или директор.")
+        return
+    context.user_data["ann"] = {"step": "text"}
+    await msg.reply_text("📣 Пришли текст объявления (можно с жирным, курсивом, ссылками, или фото с подписью).\n"
+                         "Отмена: /cancel")
+
+
+async def _ann_text(update, context):
+    msg = update.effective_message
+    a = context.user_data["ann"]
+    if msg.photo:
+        a["photo"] = msg.photo[-1].file_id
+        a["html"] = msg.caption_html or ""
+    else:
+        a["photo"] = None
+        a["html"] = msg.text_html or ""
+    if not a["html"] and not a["photo"]:
+        await msg.reply_text("Пустое сообщение — пришли текст.")
+        return
+    a["step"] = "setup"
+    a["topics"] = await _ann_topics()
+    if not a["topics"]:
+        await msg.reply_text("Нет ни одной привязанной группы — сначала /bind в теме.")
+        context.user_data.pop("ann", None)
+        return
+    a["target"] = a["topics"][0][0]
+    await msg.reply_text("👀 Предпросмотр — так увидят в группе:")
+    if a["photo"]:
+        await context.bot.send_photo(msg.chat_id, a["photo"], caption=a["html"] or None, parse_mode="HTML")
+    else:
+        await context.bot.send_message(msg.chat_id, a["html"], parse_mode="HTML", disable_web_page_preview=False)
+    m = await msg.reply_text("Куда и когда?", reply_markup=_ann_kb(a, a["topics"]))
+    a["panel"] = m.message_id
+
+
+async def _ann_when(update, context):
+    msg = update.effective_message
+    a = context.user_data["ann"]
+    if msg.text.strip().lower() in ("сейчас", "now", "hozir"):
+        a["when"] = None
+    else:
+        at = _parse_when_words(msg.text.split())
+        if not at or at < _tk_now() + timedelta(minutes=1):
+            await msg.reply_text("Не понял или это время уже прошло. Пример: «завтра 09:00», «25.10 18:30» или «сейчас».")
+            return
+        a["when"] = at.isoformat()
+    a["step"] = "setup"
+    await msg.reply_text("Ок.", reply_markup=None)
+    m = await msg.reply_text("Куда и когда?", reply_markup=_ann_kb(a, a["topics"]))
+    a["panel"] = m.message_id
+
+
+async def announce_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    a = context.user_data.get("ann")
+    if not a or a.get("step") not in ("setup", "when"):
+        await q.answer("Начни заново: /announce", show_alert=True)
+        await q.edit_message_reply_markup(None)
+        return
+    data = q.data
+    if data.startswith("an_t_"):
+        a["target"] = data[5:]
+        await q.answer()
+        await q.edit_message_reply_markup(_ann_kb(a, a["topics"]))
+        return
+    if data == "an_pin":
+        a["pin"] = not a.get("pin")
+        await q.answer()
+        await q.edit_message_reply_markup(_ann_kb(a, a["topics"]))
+        return
+    if data == "an_when":
+        a["step"] = "when"
+        await q.answer()
+        await q.message.reply_text("🕘 Когда отправить? Напиши «сейчас» или дату и время по Ташкенту: «завтра 09:00», «25.10 18:30».")
+        return
+    if data == "an_cancel":
+        context.user_data.pop("ann", None)
+        await q.answer("Отменено")
+        await q.edit_message_text("✖ Объявление отменено.")
+        return
+    # ✅ Отправить
+    chat_id, thread = (int(x) for x in a["target"].split(":"))
+    from db.models import AsyncSessionLocal, Announcement, User
+    from sqlalchemy import select
+    from datetime import datetime as _dt
+    async with AsyncSessionLocal() as s:
+        uid = (await s.execute(select(User.id).where(User.telegram_id == q.from_user.id))).scalar_one_or_none()
+        ann = Announcement(chat_id=chat_id, thread_id=thread or None, text_html=a["html"], photo_id=a.get("photo"),
+                           pin=bool(a.get("pin")), send_at=_dt.fromisoformat(a["when"]) if a.get("when") else None,
+                           status="scheduled", created_by=uid)
+        s.add(ann)
+        await s.commit()
+        aid = ann.id
+    context.user_data.pop("ann", None)
+    label = next((l for k, l in a["topics"] if k == a["target"]), a["target"])
+    if a.get("when"):
+        await q.answer("Запланировано")
+        await q.edit_message_text(f"🕘 Запланировано на {_dt_fmt(a['when'])} → {label}" + (" · 📌" if a.get("pin") else ""),
+                                  reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("✖ Отменить отправку", callback_data=f"anx_{aid}")]]))
+        return
+    ok, err = await _send_announcement(context.bot, aid)
+    await q.answer("Отправлено" if ok else "Не получилось", show_alert=not ok)
+    await q.edit_message_text((f"✅ Отправлено → {label}" + (" · 📌" if a.get("pin") else "")) if ok else f"⚠️ Не отправлено: {err}")
+
+
+async def announce_cancel_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    aid = int(q.data.split("_")[1])
+    from db.models import AsyncSessionLocal, Announcement
+    from sqlalchemy import select
+    async with AsyncSessionLocal() as s:
+        a = (await s.execute(select(Announcement).where(Announcement.id == aid))).scalar_one_or_none()
+        if not a or a.status != "scheduled":
+            await q.answer("Уже отправлено или отменено", show_alert=True)
+            await q.edit_message_reply_markup(None)
+            return
+        a.status = "cancelled"
+        await s.commit()
+    await q.answer("Отменено")
+    await q.edit_message_text("✖ Отложенное объявление отменено.")
+
+
+async def _send_announcement(bot_, aid):
+    """Post one announcement (General: no thread id), pin if asked. Returns (ok, error)."""
+    from db.models import AsyncSessionLocal, Announcement
+    from sqlalchemy import select
+    from datetime import datetime as _dt, timezone as _tz
+    async with AsyncSessionLocal() as s:
+        a = (await s.execute(select(Announcement).where(Announcement.id == aid))).scalar_one_or_none()
+        if not a or a.status != "scheduled":
+            return False, "уже обработано"
+        kw = {"message_thread_id": a.thread_id} if a.thread_id else {}
+        try:
+            if a.photo_id:
+                m = await bot_.send_photo(a.chat_id, a.photo_id, caption=a.text_html or None, parse_mode="HTML", **kw)
+            else:
+                m = await bot_.send_message(a.chat_id, a.text_html, parse_mode="HTML", **kw)
+            a.message_id = m.message_id
+            a.status, a.sent_at = "sent", _dt.now(_tz.utc)
+            if a.pin:
+                try:
+                    await bot_.pin_chat_message(a.chat_id, m.message_id, disable_notification=False)
+                except Exception as e:
+                    a.error = f"не закрепилось: {e}"[:300]
+            await s.commit()
+            return True, None
+        except Exception as e:
+            a.status, a.error = "failed", str(e)[:300]
+            await s.commit()
+            return False, str(e)[:200]
+
+
+async def announcements_job(context: ContextTypes.DEFAULT_TYPE):
+    """Every minute (and right after start): post scheduled announcements that are due."""
+    try:
+        from db.models import AsyncSessionLocal, Announcement
+        from sqlalchemy import select, or_
+        from datetime import datetime as _dt, timezone as _tz
+        async with AsyncSessionLocal() as s:
+            due = (await s.execute(select(Announcement.id).where(
+                Announcement.status == "scheduled", Announcement.send_at.isnot(None),
+                Announcement.send_at <= _dt.now(_tz.utc)).order_by(Announcement.send_at).limit(20))).scalars().all()
+        for aid in due:
+            await _send_announcement(context.bot, aid)
+    except Exception as e:
+        logger.warning(f"announcements_job: {e}")
+
+
+async def cancel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    for k in ("ann", "submit_task", "eta_task", "late_task"):
+        context.user_data.pop(k, None)
+    await update.effective_message.reply_text("Ок, отменил.")
+
+
 # ── work in Telegram: role keyboard in the bot's private chat ─────────────
 # Planning lives in the Mini App; the hand-in / review loop runs here on buttons.
 BTN_SUBMIT = "📤 Сдать работу"
@@ -1106,6 +1781,13 @@ async def dm_submission(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """The file / link for the picked task: → review, posted to the project topic as a new
     version with ✅ Принять / 🔄 Правки for the AM."""
     msg = update.effective_message
+    ann = context.user_data.get("ann")
+    if ann and ann.get("step") == "text":
+        await _ann_text(update, context)
+        return
+    if ann and ann.get("step") == "when" and msg.text:
+        await _ann_when(update, context)
+        return
     if context.user_data.get("late_task") and msg.text:
         await _late_answer(update, context, context.user_data["late_task"])
         return
@@ -1210,14 +1892,48 @@ async def _post_for_review(context, s, task, version, who, fid=None, ftype=None,
     for chat_id, thread_id in targets:
         try:
             if fid:
-                await send(chat_id, fid, caption=cap[:1024], message_thread_id=thread_id or None,
-                           reply_markup=_review_kb(task.id, client))
+                m = await send(chat_id, fid, caption=cap[:1024], message_thread_id=thread_id or None,
+                               reply_markup=_review_kb(task.id, client))
             else:
-                await context.bot.send_message(chat_id, cap, message_thread_id=thread_id or None,
-                                               reply_markup=_review_kb(task.id, client))
+                m = await context.bot.send_message(chat_id, cap, message_thread_id=thread_id or None,
+                                                   reply_markup=_review_kb(task.id, client))
+            if in_topic and chat_id < 0:
+                await _set_review_link(task.id, chat_id, m.message_id)
         except Exception as e:
             logger.warning(f"post_for_review {chat_id}: {e}")
     return in_topic
+
+
+async def _set_review_link(task_id, chat_id, msg_id):
+    try:
+        from db.models import AsyncSessionLocal, Task
+        from sqlalchemy import update as sa_update
+        async with AsyncSessionLocal() as s:
+            await s.execute(sa_update(Task).where(Task.id == task_id).values(
+                review_chat_id=chat_id, review_msg_id=msg_id, review_nudged_at=None))
+            await s.commit()
+    except Exception as e:
+        logger.warning(f"_set_review_link: {e}")
+
+
+def _msg_link(chat_id, msg_id):
+    """https://t.me/c/<id>/<msg> — opens the message (inside its topic) for group members."""
+    c = str(chat_id)
+    return f"https://t.me/c/{c[4:] if c.startswith('-100') else c.lstrip('-')}/{msg_id}" if chat_id and msg_id else None
+
+
+def _work_hours(a, b):
+    """Hours between a and b that fall into the working day (09:00–21:00 Tashkent)."""
+    if not a or b <= a:
+        return 0.0
+    a, b = a.astimezone(_TASHKENT), b.astimezone(_TASHKENT)
+    total, day = 0.0, a.replace(hour=0, minute=0, second=0, microsecond=0)
+    while day < b:
+        lo, hi = max(a, day.replace(hour=9)), min(b, day.replace(hour=21))
+        if hi > lo:
+            total += (hi - lo).total_seconds() / 3600
+        day += timedelta(days=1)
+    return total
 
 
 async def review_list(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1294,8 +2010,8 @@ async def pg_overdue_job(context: ContextTypes.DEFAULT_TYPE):
     """Every ~5 min: (1) remind assignees 2 h before the deadline (task not handed in),
     (2) notify about tasks overdue by >15 min, once each — but not 21:00–09:00."""
     try:
-        from db.models import AsyncSessionLocal, Task, ProjectChat
-        from sqlalchemy import select
+        from db.models import AsyncSessionLocal, Task, ProjectChat, TaskAssignee, User
+        from sqlalchemy import select, or_
         from datetime import datetime as _dt, timezone as _tz, timedelta as _td
         now = _dt.now(_tz.utc)
         async with AsyncSessionLocal() as s:
@@ -1307,9 +2023,14 @@ async def pg_overdue_job(context: ContextTypes.DEFAULT_TYPE):
                 left = int((task.deadline - now).total_seconds() // 60)
                 left_s = f"{left // 60} ч {left % 60} мин" if left >= 60 else f"{left} мин"
                 dl = task.deadline.astimezone(_TASHKENT).strftime("%H:%M")
-                await _dm_assignees(context, s, task,
-                                    f"⏳ До дедлайна {left_s} (в {dl}): {task.title}\n"
-                                    f"Готово — сдавай 👇", kb=_submit_btn(task.id))
+                if task.status == "pending":      # not even started
+                    await _dm_assignees(context, s, task,
+                                        f"⏳ До дедлайна {left_s} (в {dl}), а задача ещё не в работе:\n«{task.title}»\nНачни 👇",
+                                        kb=InlineKeyboardMarkup([[InlineKeyboardButton("▶ В работу", callback_data=f"take_{task.id}")]]))
+                else:
+                    await _dm_assignees(context, s, task,
+                                        f"⏳ До дедлайна {left_s} (в {dl}): {task.title}\n"
+                                        f"Готово — сдавай 👇", kb=_submit_btn(task.id))
                 task.remind_notified_at = now
             await s.commit()
 
@@ -1335,7 +2056,8 @@ async def pg_overdue_job(context: ContextTypes.DEFAULT_TYPE):
             for task in unseen:
                 if task.accept_nudged_at is None:
                     await _dm_assignees(context, s, task, f"👀 Ты ещё не подтвердил задачу «{task.title}»"
-                                        + (f"\n⏰ {task.deadline.astimezone(_TASHKENT):%d.%m %H:%M}" if task.deadline else ""),
+                                        + (f"\n⏰ {task.deadline.astimezone(_TASHKENT):%d.%m %H:%M}" if task.deadline else "")
+                                        + "\n\nТак AM видит, что задача у тебя. Не успеваешь — жми ⏰",
                                         kb=_task_kb(task.id))
                     task.accept_nudged_at = now
                 elif task.accept_nudged_at < now - _td(hours=2):
@@ -1351,6 +2073,36 @@ async def pg_overdue_job(context: ContextTypes.DEFAULT_TYPE):
                         except Exception:
                             pass
                     task.accept_escalated_at = now
+            await s.commit()
+
+            # a version waits for the AM's review > 4 working hours → one message per AM, once a day
+            waiting = (await s.execute(select(Task).where(
+                Task.status == "review", Task.submitted_at.isnot(None),
+                or_(Task.review_nudged_at.is_(None), Task.review_nudged_at < now - _td(hours=24)))
+                .limit(100))).scalars().all()
+            per_am = {}
+            for task in waiting:
+                h = _work_hours(task.submitted_at, now)
+                if h < 4:
+                    continue
+                for am in await _project_am_tgs(s, task.project_id):
+                    per_am.setdefault(am, []).append((task, h))
+            for am, items in per_am.items():
+                lines = []
+                for task, h in sorted(items, key=lambda x: -x[1])[:15]:
+                    who = ", ".join((await s.execute(select(User.full_name).join(TaskAssignee, TaskAssignee.user_id == User.id)
+                                     .where(TaskAssignee.task_id == task.id))).scalars().all()) or "—"
+                    link = _msg_link(task.review_chat_id, task.review_msg_id)
+                    lines.append(f"• «{task.title}» — {who}, ждёт ~{round(h)} раб. ч" + (f"\n  {link}" if link else ""))
+                try:
+                    await context.bot.send_message(am, "👀 Ждут твоей проверки дольше 4 рабочих часов:\n\n" + "\n".join(lines)
+                                                   + "\n\nПроверь: ✅ Принять / 🔄 Правки под версией в теме "
+                                                     "или «👀 На проверке» внизу.", disable_web_page_preview=True)
+                except Exception:
+                    pass
+            for task in waiting:
+                if _work_hours(task.submitted_at, now) >= 4:
+                    task.review_nudged_at = now
             await s.commit()
 
             # the client has been silent for a day -> nudge the AM who sent it
@@ -1707,6 +2459,8 @@ async def _post_init(app: Application):
             BotCommand("install", "Поставить иконку на телефон"),
             BotCommand("bind",    "Привязать тему к проекту / завести клиента (AM)"),
             BotCommand("where",   "К какому проекту привязана эта тема"),
+            BotCommand("task",    "Задача из сообщения: ответь /task @кто завтра 13:00 (AM)"),
+            BotCommand("shoot",   "Съёмка из сообщения: ответь /shoot пятница 10:00 @кто (AM)"),
         ])
         logger.info("✅ menu button + commands set")
     except Exception as e:
@@ -1721,6 +2475,8 @@ def build_app(builder=None):
 
     app.job_queue.run_repeating(pg_overdue_job, interval=300, first=90)
     app.job_queue.run_repeating(shoot_reminder_job, interval=300, first=120)
+    # scheduled announcements: checked every minute and right after a (re)start
+    app.job_queue.run_repeating(announcements_job, interval=60, first=10)
 
     # Commands
     app.add_handler(CommandHandler("start",   start))
@@ -1728,6 +2484,14 @@ def build_app(builder=None):
     app.add_handler(CommandHandler("bind",    bind_cmd))
     app.add_handler(CommandHandler("unbind",  unbind_cmd))
     app.add_handler(CommandHandler("where",   where_cmd))
+    app.add_handler(CommandHandler("task",    task_cmd))
+    app.add_handler(CommandHandler("shoot",   shoot_cmd))
+    app.add_handler(CommandHandler("announce", announce_cmd))
+    app.add_handler(CommandHandler("cancel",  cancel_cmd))
+    app.add_handler(CallbackQueryHandler(draft_cb, pattern=r"^dr_(ok|app|no|proj_\d+)$"))
+    app.add_handler(CallbackQueryHandler(shoot_card_cb, pattern=r"^sh(mv|cx)_\d+$"))
+    app.add_handler(CallbackQueryHandler(announce_cb, pattern=r"^an_"))
+    app.add_handler(CallbackQueryHandler(announce_cancel_cb, pattern=r"^anx_\d+$"))
     app.add_handler(CallbackQueryHandler(bind_pick_cb, pattern=r"^pcbind_\d+_\d+$"))
 
     # Group media log + reaction-to-reference
@@ -1754,6 +2518,8 @@ def build_app(builder=None):
     app.add_handler(MessageHandler(
         filters.TEXT & filters.REPLY & ~filters.COMMAND,      # group topic or the AM's private chat
         revision_comment_reply), group=3)
+    app.add_handler(MessageHandler(
+        filters.TEXT & filters.REPLY & filters.ChatType.GROUPS & ~filters.COMMAND, shoot_move_reply), group=6)
     app.add_handler(MessageHandler(
         filters.ChatType.PRIVATE & ~filters.COMMAND & ~filters.REPLY
         & ~filters.Text([BTN_SUBMIT, BTN_REVIEW, BTN_APP])
