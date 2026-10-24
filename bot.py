@@ -82,8 +82,10 @@ async def _pg_role(telegram_id: int):
 
 
 # ✍ is the documented "→ references" reaction (free set); 🏆 and the old Premium-only
-# 📌 📎 ⭐ ✅ keep working too. ✍ comes in two encodings (with/without U+FE0F).
-REF_EMOJI = {"✍", "✍️", "🏆", "📌", "📎", "⭐", "✅"}
+# 📌 📎 ⭐ keep working too (a fallback — the buttons under a file are the main way).
+# ✅ is NOT one: people read it as «принято». ✍ comes with or without U+FE0F.
+REF_EMOJI = {"✍", "✍️", "🏆", "📌", "📎", "⭐"}
+ANON_ADMIN_ID = 1087968824          # @GroupAnonymousBot: an admin posting anonymously
 
 
 async def group_media_log(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -94,6 +96,8 @@ async def group_media_log(update: Update, context: ContextTypes.DEFAULT_TYPE):
     fid = kind = mime = fname = None
     if msg.photo:
         fid, kind = msg.photo[-1].file_id, "photo"
+    elif msg.video:
+        fid, kind, mime, fname = msg.video.file_id, "video", msg.video.mime_type, msg.video.file_name
     elif msg.document:
         d = msg.document
         fid, kind, mime, fname = d.file_id, "document", d.mime_type, d.file_name
@@ -109,7 +113,7 @@ async def group_media_log(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if exists:
                 return
             s.add(GroupMedia(chat_id=update.effective_chat.id, message_id=msg.message_id,
-                             thread_id=getattr(msg, "message_thread_id", None),
+                             thread_id=_thread_of(msg),
                              tg_file_id=fid, kind=kind, mime=mime, file_name=fname))
             await s.commit()
     except Exception as e:
@@ -117,7 +121,7 @@ async def group_media_log(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def reaction_ref(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """React to a group photo/file with ✍ (also 🏆, 📌, 📎, ⭐, ✅) → it lands in the project's references. Un-react removes it."""
+    """React to a group photo/video/file with ✍ (also 🏆, 📌, 📎, ⭐) → it lands in the project's references. Un-react removes it."""
     r = update.message_reaction
     if not r or not r.chat:
         return
@@ -143,12 +147,7 @@ async def reaction_ref(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 GroupMedia.message_id == r.message_id))).scalar_one_or_none()
             if not gm:
                 return
-            proj = (await s.execute(select(ProjectChat.project_id).where(
-                ProjectChat.chat_id == r.chat.id,
-                ProjectChat.thread_id == (gm.thread_id or None)))).scalar_one_or_none()
-            if not proj:
-                proj = (await s.execute(select(ProjectChat.project_id).where(
-                    ProjectChat.chat_id == r.chat.id))).scalar_one_or_none()
+            proj = await _topic_project(s, r.chat.id, gm.thread_id, bool(getattr(r.chat, "is_forum", False)))
             if not proj:
                 return
             uid = (await s.execute(select(User.id).where(User.telegram_id == actor))).scalar_one_or_none()
@@ -170,96 +169,248 @@ async def reaction_ref(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 SUBMIT_STATUSES = ("pending", "in_progress", "revision", "overdue", "review")   # a new file = new version
+BATCH_SECONDS = 120          # files of one person in one topic within 2 min = one answer, one version
+PROMPT_TTL = 600             # an unanswered «что это?» disappears after 10 min
+BIG_VIDEO = 200 * 1024 * 1024
+
+
+def _once_a_day(context, key):
+    """True the first time `key` is seen today (Tashkent) — for «тема не привязана» notices."""
+    seen = context.chat_data.setdefault("daily", {})
+    today = _tk_now().strftime("%Y-%m-%d")
+    if seen.get(key) == today:
+        return False
+    seen[key] = today
+    return True
+
+
+def _is_anonymous(msg, chat):
+    """An admin with «Анонимность» on: from = GroupAnonymousBot, sender_chat = the group."""
+    return bool((msg.from_user and msg.from_user.id == ANON_ADMIN_ID)
+                or (msg.sender_chat and msg.sender_chat.id == chat.id))
+
+
+async def _warn_anonymous(context, msg, chat):
+    if _once_a_day(context, f"anon_{_thread_of(msg)}"):
+        await context.bot.send_message(
+            chat.id, "🕶 Сообщение анонимное — я не знаю, кто это, и не могу засчитать файл или правку.\n"
+                     "Отключите «Анонимность» в правах админа (Настройки группы → Администраторы).",
+            message_thread_id=_thread_of(msg))
+
+
+def _file_of(msg):
+    if msg.photo:
+        f = msg.photo[-1]
+        return {"file_id": f.file_id, "file_type": "photo", "mime": "image/jpeg", "file_name": None,
+                "size": f.file_size or 0, "msg_id": msg.message_id}
+    if msg.video:
+        v = msg.video
+        return {"file_id": v.file_id, "file_type": "video", "mime": v.mime_type, "file_name": v.file_name,
+                "size": v.file_size or 0, "msg_id": msg.message_id}
+    if msg.document:
+        d = msg.document
+        return {"file_id": d.file_id, "file_type": "document", "mime": d.mime_type, "file_name": d.file_name,
+                "size": d.file_size or 0, "msg_id": msg.message_id}
+    return None
+
+
+def _file_kb(tasks, big):
+    """Executor with tasks here: hand in to one of them / references / raw footage / no.
+    Everyone else (AM, director, admin, no tasks): references / no."""
+    rows = []
+    src = [InlineKeyboardButton("📁 Это исходник", callback_data="fb_src_0")]
+    if tasks and big:
+        rows.append(src)          # a 200 MB+ video is almost always raw footage
+    for tid, title in tasks:
+        rows.append([InlineKeyboardButton(f"📤 Сдать в «{title}»"[:64], callback_data=f"fb_sub_{tid}")])
+    tail = [InlineKeyboardButton("📌 В референсы", callback_data="fb_ref_0")]
+    if tasks and not big:
+        tail.append(src[0])
+    rows.append(tail)
+    rows.append([InlineKeyboardButton("✖ Не надо", callback_data="fb_no_0")])
+    return InlineKeyboardMarkup(rows)
 
 
 async def submit_file_prompt(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """A photo/video/document dropped in a project's bound topic by someone with tasks there:
-    one open task → attached right away as the next version; several → «к какой задаче?»
-    (only their own). No own task here (raw footage, an AM sharing something) → silence;
-    the ✍ reaction still saves it to references. An album asks once."""
+    """A photo / video / file in a group topic. Not every file is a hand-in, so the bot asks
+    under it, with buttons: hand in to my task / references / raw footage / no. Files of one
+    person in one topic within 2 minutes get ONE question (and become one version)."""
     msg = update.effective_message
-    if not msg or update.effective_chat.type not in ("group", "supergroup"):
+    chat = update.effective_chat
+    if not msg or chat.type not in ("group", "supergroup"):
         return
-    fid = ftype = mime = fname = None
-    if msg.photo:
-        fid, ftype = msg.photo[-1].file_id, "photo"
-    elif msg.video:
-        fid, ftype, mime, fname = msg.video.file_id, "video", msg.video.mime_type, msg.video.file_name
-    elif msg.document:
-        d = msg.document
-        fid, ftype, mime, fname = d.file_id, "document", d.mime_type, d.file_name
-    if not fid:
+    f = _file_of(msg)
+    if not f:
         return
-    # an album = several updates with one media_group_id: only its first file is handled
-    if msg.media_group_id:
-        seen = context.chat_data.setdefault("albums", {})
-        if msg.media_group_id in seen:
-            return
-        seen[msg.media_group_id] = True
-        if len(seen) > 200:
-            seen.pop(next(iter(seen)))
+    if _is_anonymous(msg, chat):
+        await _warn_anonymous(context, msg, chat)
+        return
+    thread = _thread_of(msg)
+    who = update.effective_user.id
+    now = _tk_now().timestamp()
 
-    thread_id = getattr(msg, "message_thread_id", None) or 0
+    # same person, same topic, within 2 min → add to the open question
+    bkey = f"batch_{thread}_{who}"
+    b = context.chat_data.get(bkey)
+    if b and not b.get("done") and now - b["last"] <= BATCH_SECONDS and context.chat_data.get(f"fb_{b['mid']}") is b:
+        b["files"].append(f)
+        b["last"] = now
+        big = any(x["file_type"] in ("video", "document") and x["size"] >= BIG_VIDEO for x in b["files"])
+        try:
+            await context.bot.edit_message_text(
+                f"📎 Файлов: {len(b['files'])}. Что это?", chat_id=chat.id, message_id=b["mid"],
+                reply_markup=_file_kb(b["tasks"], big))
+        except Exception:
+            pass
+        return
+
     try:
         from db.models import AsyncSessionLocal, Task, TaskAssignee, User
         from sqlalchemy import select, or_
         async with AsyncSessionLocal() as s:
-            proj_id = await _topic_project(s, msg.chat_id, thread_id)
-            if not proj_id:
-                return  # chat/topic isn't bound to a project (see /bind) — nothing to do
-            me = (await s.execute(select(User.id).where(
-                User.telegram_id == update.effective_user.id))).scalar_one_or_none()
-            if not me:
+            pid = await _topic_project(s, chat.id, thread, bool(chat.is_forum))
+            if not pid:
+                if chat.is_forum and _once_a_day(context, f"unbound_{thread}"):
+                    await msg.reply_text("📌 Эта тема не привязана к проекту — файлы отсюда не попадут в задачи.\n"
+                                         "AM: напишите здесь /bind")
                 return
-            mine = select(TaskAssignee.task_id).where(TaskAssignee.user_id == me)
-            tasks = (await s.execute(select(Task.id, Task.title).where(
-                Task.project_id == proj_id, Task.status.in_(SUBMIT_STATUSES),
-                or_(Task.assignee_id == me, Task.id.in_(mine)))
-                .order_by(Task.priority != "urgent", Task.deadline.is_(None), Task.deadline)
-                .limit(20))).all()
+            me = (await s.execute(select(User).where(User.telegram_id == who))).scalar_one_or_none()
+            tasks = []
+            if me and me.is_active and me.role not in MANAGER_ROLES:
+                mine = select(TaskAssignee.task_id).where(TaskAssignee.user_id == me.id)
+                tasks = [tuple(r) for r in (await s.execute(select(Task.id, Task.title).where(
+                    Task.project_id == pid, Task.status.in_(SUBMIT_STATUSES),
+                    or_(Task.assignee_id == me.id, Task.id.in_(mine)))
+                    .order_by(Task.priority != "urgent", Task.deadline.is_(None), Task.deadline)
+                    .limit(8))).all()]
     except Exception as e:
         logger.warning(f"submit_file_prompt: {e}")
         return
-    if not tasks:
+
+    big = f["file_type"] in ("video", "document") and f["size"] >= BIG_VIDEO
+    ask = await msg.reply_text("📎 Что это?", reply_markup=_file_kb(tasks, big))
+    b = {"mid": ask.message_id, "owner": who, "project_id": pid, "tasks": tasks, "files": [f],
+         "last": now, "done": False, "chat_id": chat.id}
+    context.chat_data[bkey] = b
+    context.chat_data[f"fb_{ask.message_id}"] = b
+    if context.job_queue:
+        context.job_queue.run_once(_expire_file_prompt, PROMPT_TTL, chat_id=chat.id,
+                                   data={"mid": ask.message_id}, name=f"fbexp_{chat.id}_{ask.message_id}")
+
+
+async def _expire_file_prompt(context: ContextTypes.DEFAULT_TYPE):
+    """Nobody pressed anything in 10 min — remove the question."""
+    mid = context.job.data["mid"]
+    b = context.chat_data.pop(f"fb_{mid}", None) if context.chat_data is not None else None
+    if b and not b.get("done"):
+        b["done"] = True
+        try:
+            await context.bot.delete_message(context.job.chat_id, mid)
+        except Exception:
+            pass
+
+
+async def file_choice_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """📤 Сдать в «…» / 📌 В референсы / 📁 Это исходник / ✖ Не надо under a file."""
+    q = update.callback_query
+    m = re.match(r"^fb_(sub|ref|src|no)_(\d+)$", q.data or "")
+    if not m:
+        await q.answer()
         return
-
-    pending = {"file_id": fid, "file_type": ftype, "from_user": update.effective_user.id,
-               "project_id": proj_id, "mime": mime, "file_name": fname,
-               "caption": (msg.caption or "").strip(), "chat_id": msg.chat_id}
-    if len(tasks) == 1:
-        res = await _submit_from_group(context, tasks[0][0], pending)
-        if res:
-            task, version, prev = res
-            context.chat_data[f"undo_{task.id}"] = {**prev, "by": update.effective_user.id}
-            await msg.reply_text(f"📎 Версия {version} · «{task.title}» — на проверке\n"
-                                 f"AM: смотри файл выше и жми кнопку 👇",
-                                 message_thread_id=thread_id or None,
-                                 reply_markup=_review_kb(task.id, undo=True))
+    mid, action, tid = q.message.message_id, m.group(1), int(m.group(2))
+    b = context.chat_data.get(f"fb_{mid}")
+    if not b or b.get("done"):
+        await q.answer("Уже решено или кнопка устарела", show_alert=True)
+        try:
+            await q.message.delete()
+        except Exception:
+            pass
         return
+    presser = q.from_user.id
+    role = await _pg_role(presser)
+    is_mgr = role in MANAGER_ROLES
+    if action == "ref" and not is_mgr:
+        await q.answer("В референсы сохраняет AM, директор или админ", show_alert=True)
+        return
+    if action in ("sub", "src") and presser != b["owner"]:
+        await q.answer("Это решает тот, кто прислал файл", show_alert=True)
+        return
+    if action == "no" and presser != b["owner"] and not is_mgr:
+        await q.answer("Это решает тот, кто прислал файл, или AM", show_alert=True)
+        return
+    b["done"] = True
+    context.chat_data.pop(f"fb_{mid}", None)
+    name = await _user_name(presser) or q.from_user.first_name
 
-    # several tasks: which one? (the callback can't carry the file — 64-byte limit)
-    context.chat_data[f"subfile_{msg.message_id}"] = pending
-    kb = [[InlineKeyboardButton(f"📋 {title}"[:64], callback_data=f"subfile_{msg.message_id}_{tid}")]
-          for tid, title in tasks]
-    kb.append([InlineKeyboardButton("✖ Это не сдача", callback_data=f"subskip_{msg.message_id}")])
-    await msg.reply_text("📎 К какой задаче этот файл?", message_thread_id=thread_id or None,
-                         reply_markup=InlineKeyboardMarkup(kb))
+    if action == "no":
+        await q.answer("Ок")
+        try:
+            await q.message.delete()
+        except Exception:
+            await q.edit_message_text("✖")
+        return
+    if action == "src":
+        await q.answer("Отмечено как исходник")
+        await q.edit_message_text(f"📁 Исходник · {name}")
+        return
+    if action == "ref":
+        try:
+            from db.models import AsyncSessionLocal, ReferenceItem, User
+            from sqlalchemy import select
+            async with AsyncSessionLocal() as s:
+                uid = (await s.execute(select(User.id).where(User.telegram_id == presser))).scalar_one_or_none()
+                for x in b["files"]:
+                    exists = (await s.execute(select(ReferenceItem.id).where(
+                        ReferenceItem.project_id == b["project_id"], ReferenceItem.tg_chat_id == b["chat_id"],
+                        ReferenceItem.tg_message_id == x["msg_id"]))).first()
+                    if not exists:
+                        s.add(ReferenceItem(project_id=b["project_id"], kind="file", tg_file_id=x["file_id"],
+                                            mime=x["mime"], file_name=x["file_name"] or {"photo": "фото", "video": "видео"}.get(x["file_type"], "файл"),
+                                            tg_chat_id=b["chat_id"], tg_message_id=x["msg_id"], added_by=uid))
+                await s.commit()
+        except Exception as e:
+            logger.warning(f"file_choice ref: {e}")
+            await q.answer("Не получилось сохранить", show_alert=True)
+            b["done"] = False
+            context.chat_data[f"fb_{mid}"] = b
+            return
+        await q.answer("В референсах ✅")
+        await q.edit_message_text(f"📌 В референсах · {name}" + (f" ({len(b['files'])})" if len(b["files"]) > 1 else ""))
+        return
+    # hand-in: all files of the batch = ONE version
+    pending = {**b["files"][0], "from_user": b["owner"], "project_id": b["project_id"], "chat_id": b["chat_id"]}
+    res = await _submit_from_group(context, tid, pending, extra=b["files"][1:])
+    if not res:
+        await q.answer("Задача не найдена или уже закрыта", show_alert=True)
+        return
+    task, version = res
+    await q.answer(f"Сдано: версия {version}")
+    await q.edit_message_text(f"📤 Версия {version} · «{task.title}» — на проверке",
+                              reply_markup=_review_kb(task.id))
 
 
-async def _submit_from_group(context, task_id, pending):
-    """Attach a file posted in the topic to a task as its next version (status → review),
-    tell the AM in charge, offer the executor their next task. Returns (task, version, prev)
-    where prev lets «✖ Это не сдача» put things back."""
+async def _user_name(tg_id):
     try:
-        from db.models import AsyncSessionLocal, Task, User, Project, Client
+        from db.models import AsyncSessionLocal, User
+        from sqlalchemy import select
+        async with AsyncSessionLocal() as s:
+            return (await s.execute(select(User.full_name).where(User.telegram_id == tg_id))).scalar_one_or_none()
+    except Exception:
+        return None
+
+
+async def _submit_from_group(context, task_id, pending, extra=()):
+    """Attach a file posted in the topic to a task as its next version (status → review);
+    the rest of the batch goes to the task's references. Tells the AM in charge and offers
+    the executor their next task. Returns (task, version)."""
+    try:
+        from db.models import AsyncSessionLocal, Task, User, Project, Client, ReferenceItem
         from sqlalchemy import select
         from datetime import datetime as _dt, timezone as _tz
         async with AsyncSessionLocal() as s:
             task = (await s.execute(select(Task).where(Task.id == task_id))).scalar_one_or_none()
-            if not task:
+            if not task or task.status not in SUBMIT_STATUSES:
                 return None
-            prev = {"status": task.status, "file_id": task.file_id, "file_type": task.file_type,
-                    "submitted_at": task.submitted_at}
             task.file_id, task.file_type = pending["file_id"], pending["file_type"]
             task.status = "review"
             task.submitted_at = _dt.now(_tz.utc)
@@ -267,159 +418,66 @@ async def _submit_from_group(context, task_id, pending):
             await s.commit()
             await _log_task_status(s, task.id, "review", pending["from_user"])
             version = await _task_version(s, task.id)
+            uid = (await s.execute(select(User.id).where(User.telegram_id == pending["from_user"]))).scalar_one_or_none()
+            for i, x in enumerate(extra, 2):
+                s.add(ReferenceItem(task_id=task.id, kind="file", tg_file_id=x["file_id"], mime=x["mime"],
+                                    file_name=x["file_name"] or f"Версия {version} · файл {i}",
+                                    tg_chat_id=pending["chat_id"], tg_message_id=x["msg_id"], added_by=uid))
+            await s.commit()
             who = (await s.execute(select(User.full_name).where(
                 User.telegram_id == pending["from_user"]))).scalar_one_or_none() or "Кто-то"
             cname = None
             if task.project_id:
                 cname = (await s.execute(select(Client.name).join(Project, Project.client_id == Client.id)
                          .where(Project.id == task.project_id))).scalar_one_or_none()
+            n_files = 1 + len(extra)
             for tg in await _project_am_tgs(s, task.project_id):
                 if tg == pending["from_user"]:
                     continue
                 try:
                     await context.bot.send_message(
                         tg, f"📎 {who} сдал «{task.title}»" + (f" по клиенту {cname}" if cname else "")
-                        + f" — версия {version}. Файл в теме проекта.", reply_markup=_review_kb(task.id))
+                        + f" — версия {version}" + (f" ({n_files} файла)" if n_files > 1 else "")
+                        + ". Файл в теме проекта.", reply_markup=_review_kb(task.id))
                 except Exception:
                     pass
             await _suggest_next(context, s, task)
-            return task, version, prev
+            return task, version
     except Exception as e:
         logger.warning(f"_submit_from_group: {e}")
         return None
 
 
-async def subfile_pick_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """The executor picked which of their tasks the file is for."""
+async def stale_file_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Buttons from the previous version of the file flow."""
     q = update.callback_query
-    m = re.match(r"^subfile_(\d+)_(\d+)$", q.data or "")
-    if not m:
-        await q.answer()
-        return
-    orig_msg_id, task_id = int(m.group(1)), int(m.group(2))
-    pending = context.chat_data.get(f"subfile_{orig_msg_id}")
-    if pending and q.from_user.id != pending["from_user"]:
-        await q.answer("Выбирает тот, кто прислал файл", show_alert=True)
-        return
-    await q.answer()
-    context.chat_data.pop(f"subfile_{orig_msg_id}", None)
-    if not pending:
-        await q.edit_message_text("⌛ Файл потерян (бот перезапускался) — отправь его ещё раз.")
-        return
-    res = await _submit_from_group(context, task_id, pending)
-    if not res:
-        await q.edit_message_text("Задача не найдена (возможно, удалена).")
-        return
-    task, version, prev = res
-    context.chat_data[f"undo_{task.id}"] = {**prev, "by": q.from_user.id}
-    await q.edit_message_text(f"📎 Версия {version} · «{task.title}» — на проверке\n"
-                              f"AM: смотри файл выше и жми кнопку 👇",
-                              reply_markup=_review_kb(task.id, undo=True))
-
-
-async def subfile_skip_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """«✖ Это не сдача» under the «к какой задаче?» question."""
-    q = update.callback_query
-    mid = int(q.data.split("_")[1])
-    pending = context.chat_data.get(f"subfile_{mid}")
-    if pending and q.from_user.id != pending["from_user"] and await _pg_role(q.from_user.id) not in MANAGER_ROLES:
-        await q.answer("Это решает тот, кто прислал файл", show_alert=True)
-        return
-    context.chat_data.pop(f"subfile_{mid}", None)
-    await q.answer("Ок")
+    await q.answer("Кнопка устарела — пришли файл ещё раз", show_alert=True)
     try:
-        await q.message.delete()
+        await q.edit_message_reply_markup(None)
     except Exception:
-        await q.edit_message_text("✖ Не сдача — файл просто остался в теме.")
+        pass
 
 
-async def subfile_undo_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """«✖ Это не сдача» under an auto-attached file: put the task back as it was."""
-    q = update.callback_query
-    tid = int(q.data.split("_")[1])
-    prev = context.chat_data.get(f"undo_{tid}")
-    if not prev:
-        await q.answer("Уже нельзя отменить — поправь в приложении", show_alert=True)
-        return
-    if q.from_user.id != prev["by"]:
-        await q.answer("Отменить может тот, кто прислал файл", show_alert=True)
+async def where_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/where — which project this topic is bound to."""
+    msg, chat = update.effective_message, update.effective_chat
+    if chat.type not in ("group", "supergroup"):
+        await msg.reply_text("/where работает в теме группы.")
         return
     try:
-        from db.models import AsyncSessionLocal, Task, StatusEvent
-        from sqlalchemy import select, delete as sa_delete
-        async with AsyncSessionLocal() as s:
-            task = (await s.execute(select(Task).where(Task.id == tid))).scalar_one_or_none()
-            if not task or task.status != "review":
-                await q.answer("AM уже посмотрел — поправь в приложении", show_alert=True)
-                return
-            task.status, task.file_id, task.file_type, task.submitted_at = (
-                prev["status"], prev["file_id"], prev["file_type"], prev["submitted_at"])
-            last = (await s.execute(select(StatusEvent.id).where(
-                StatusEvent.entity == "task", StatusEvent.entity_id == tid, StatusEvent.status == "review")
-                .order_by(StatusEvent.created_at.desc()).limit(1))).scalar_one_or_none()
-            if last:      # not a version after all
-                await s.execute(sa_delete(StatusEvent).where(StatusEvent.id == last))
-            await s.commit()
-    except Exception as e:
-        logger.warning(f"subfile_undo_cb: {e}")
-        await q.answer("Не получилось, попробуй ещё раз", show_alert=True)
-        return
-    context.chat_data.pop(f"undo_{tid}", None)
-    await q.answer("Отменено")
-    try:
-        await q.message.delete()
-    except Exception:
-        await q.edit_message_text("✖ Не сдача — задача как была.")
-
-
-async def subfile_keep_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """File with no fitting task: 📌 save it to the project's references, or
-    ➕ create a new task (caption = title) with the file attached, status «на проверке»."""
-    q = update.callback_query
-    await q.answer()
-    m = re.match(r"^sub(ref|new)_(\d+)$", q.data or "")
-    if not m:
-        return
-    action, orig_msg_id = m.group(1), int(m.group(2))
-    pending = context.chat_data.pop(f"subfile_{orig_msg_id}", None)
-    if not pending:
-        await q.edit_message_text("⌛ Файл потерян (бот перезапускался) — отправь его ещё раз.")
-        return
-    try:
-        from db.models import AsyncSessionLocal, ReferenceItem, Task, TaskAssignee, User
+        from db.models import AsyncSessionLocal, Project, Client
         from sqlalchemy import select
-        from datetime import datetime as _dt, timezone as _tz
         async with AsyncSessionLocal() as s:
-            uid = (await s.execute(select(User.id).where(
-                User.telegram_id == pending["from_user"]))).scalar_one_or_none()
-            default_name = {"photo": "фото", "video": "видео"}.get(pending["file_type"], "файл")
-            if action == "ref":
-                s.add(ReferenceItem(project_id=pending["project_id"], kind="file",
-                                    tg_file_id=pending["file_id"], mime=pending["mime"],
-                                    file_name=pending["file_name"] or default_name,
-                                    tg_chat_id=pending["chat_id"], tg_message_id=orig_msg_id,
-                                    added_by=uid))
-                await s.commit()
-                await q.edit_message_text("📌 Файл сохранён в референсы проекта.")
-                return
-            title = (pending["caption"].split("\n")[0][:120]
-                     or f"{default_name.capitalize()} из темы ({_dt.now().strftime('%d.%m')})")
-            task = Task(title=title, project_id=pending["project_id"], status="review",
-                        assignee_id=uid, created_by=uid, file_id=pending["file_id"],
-                        file_type=pending["file_type"], submitted_at=_dt.now(_tz.utc))
-            s.add(task)
-            await s.flush()
-            if uid:
-                s.add(TaskAssignee(task_id=task.id, user_id=uid))
-            await s.commit()
-            await _log_task_status(s, task.id, "review", pending["from_user"])
-        await q.edit_message_text(
-            f"✅ Создана задача «{title}» с этим файлом. Версия 1 — на проверке 📎\n"
-            f"Название и срок можно поправить в приложении.",
-            reply_markup=_review_kb(task.id))
+            pid = await _topic_project(s, chat.id, _thread_of(msg), bool(chat.is_forum))
+            row = (await s.execute(select(Project.name, Client.name).join(
+                Client, Client.id == Project.client_id, isouter=True).where(Project.id == pid))).first() if pid else None
     except Exception as e:
-        logger.warning(f"subfile_keep_cb: {e}")
-        await q.edit_message_text("Что-то пошло не так, попробуй ещё раз.")
+        logger.warning(f"where_cmd: {e}")
+        return
+    if row:
+        await msg.reply_text(f"📍 Эта тема привязана к проекту «{row[0]}»" + (f" · клиент {row[1]}" if row[1] else "") + ".")
+    else:
+        await msg.reply_text("📍 Эта тема ни к чему не привязана. AM: /bind")
 
 
 # ── AM review right in the group: ✅ Принять / 🔄 Правки under a submitted file ──
@@ -431,7 +489,7 @@ async def subfile_keep_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
 MANAGER_ROLES = ("admin", "am", "director")
 
 
-def _review_kb(task_id, client=False, undo=False):
+def _review_kb(task_id, client=False):
     if client:   # the AM sent it to the client and waits for their answer
         return InlineKeyboardMarkup([[
             InlineKeyboardButton("✅ Клиент принял", callback_data=f"rvok_{task_id}"),
@@ -442,8 +500,6 @@ def _review_kb(task_id, client=False, undo=False):
          InlineKeyboardButton("🔄 Правки", callback_data=f"rvfix_{task_id}")],
         [InlineKeyboardButton("🕓 На утверждении у клиента", callback_data=f"rvcli_{task_id}")],
     ]
-    if undo:   # for the executor: the file was attached automatically — maybe it isn't a hand-in
-        rows.append([InlineKeyboardButton("✖ Это не сдача", callback_data=f"subundo_{task_id}")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -623,6 +679,9 @@ async def revision_comment_reply(update: Update, context: ContextTypes.DEFAULT_T
     if not msg or not msg.reply_to_message or not msg.text:
         return
     st = context.chat_data.get(f"rvask_{msg.reply_to_message.message_id}")
+    if st and _is_anonymous(msg, update.effective_chat):
+        await _warn_anonymous(context, msg, update.effective_chat)
+        return
     if not st or await _pg_role(update.effective_user.id) not in MANAGER_ROLES:
         return
     st["items"].append(msg.text.strip()[:1000])
@@ -1203,16 +1262,19 @@ async def review_list(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await msg.reply_text("Что-то пошло не так, попробуй ещё раз.")
 
 
-async def _topic_project(s, chat_id, thread_id):
-    """Project bound to this forum topic (or to the whole chat)."""
+async def _topic_project(s, chat_id, thread_id, is_forum=True):
+    """Project bound to exactly this topic. In a forum an unbound topic has NO project —
+    never «the first binding in the chat» (that put SMART_D / Ecopark files into an
+    ASACAR task). Only a group without topics may fall back to its chat-wide binding."""
     from db.models import ProjectChat
     from sqlalchemy import select
     pid = (await s.execute(select(ProjectChat.project_id).where(
-        ProjectChat.chat_id == chat_id, ProjectChat.thread_id == (thread_id or None)))).scalar_one_or_none()
-    if not pid:
-        pid = (await s.execute(select(ProjectChat.project_id).where(
-            ProjectChat.chat_id == chat_id))).scalars().first()
-    return pid
+        ProjectChat.chat_id == chat_id, ProjectChat.thread_id.is_not_distinct_from(thread_id or None))
+        .order_by(ProjectChat.id.desc()).limit(1))).scalar_one_or_none()
+    if pid or is_forum:
+        return pid
+    return (await s.execute(select(ProjectChat.project_id).where(
+        ProjectChat.chat_id == chat_id).order_by(ProjectChat.id.desc()).limit(1))).scalar_one_or_none()
 
 
 def _tk_now():
@@ -1474,7 +1536,7 @@ async def bind_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await msg.reply_text("Привязывать темы к проектам может админ, АМ или Директор.")
         return
 
-    thread_id = getattr(msg, "message_thread_id", None) or 0
+    thread_id = _thread_of(msg) or 0
     arg = " ".join(context.args).strip() if context.args else ""
 
     # ── /bind Название → создать клиента + проект + привязать ──
@@ -1567,11 +1629,13 @@ async def bind_pick_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.edit_message_text("Нет прав.")
         return
     try:
-        from db.models import AsyncSessionLocal, Project, ProjectChat
+        from db.models import AsyncSessionLocal, Project, ProjectChat, Client
         from sqlalchemy import select, delete as sa_delete
         async with AsyncSessionLocal() as s:
-            proj = (await s.execute(
-                select(Project.name).where(Project.id == pid))).scalar_one_or_none()
+            row = (await s.execute(select(Project.name, Client.name).join(
+                Client, Client.id == Project.client_id, isouter=True).where(Project.id == pid))).first()
+            proj = row[0] if row else None
+            cl = row[1] if row else None
             if not proj:
                 await q.edit_message_text("Проект не найден.")
                 return
@@ -1588,8 +1652,8 @@ async def bind_pick_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.edit_message_text("Не получилось сохранить привязку.")
         return
     await q.edit_message_text(
-        f"✅ Тема привязана к проекту «{proj}».\n"
-        f"Новые задачи этого проекта будут падать сюда. Отвязать: /unbind")
+        f"✅ Тема привязана к проекту «{proj}»" + (f" · клиент {cl}" if cl else "") + ".\n"
+        f"Новые задачи этого проекта будут падать сюда. Проверить: /where · отвязать: /unbind")
 
 
 async def unbind_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1601,7 +1665,7 @@ async def unbind_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if role not in ("admin", "am", "director"):
         await msg.reply_text("Только админ или АМ.")
         return
-    thread_id = getattr(msg, "message_thread_id", None)
+    thread_id = _thread_of(msg)
     try:
         from db.models import AsyncSessionLocal, ProjectChat
         from sqlalchemy import delete as sa_delete
@@ -1642,6 +1706,7 @@ async def _post_init(app: Application):
             BotCommand("start",   "Открыть приложение"),
             BotCommand("install", "Поставить иконку на телефон"),
             BotCommand("bind",    "Привязать тему к проекту / завести клиента (AM)"),
+            BotCommand("where",   "К какому проекту привязана эта тема"),
         ])
         logger.info("✅ menu button + commands set")
     except Exception as e:
@@ -1662,20 +1727,19 @@ def build_app(builder=None):
     app.add_handler(CommandHandler("install", install_cmd))
     app.add_handler(CommandHandler("bind",    bind_cmd))
     app.add_handler(CommandHandler("unbind",  unbind_cmd))
+    app.add_handler(CommandHandler("where",   where_cmd))
     app.add_handler(CallbackQueryHandler(bind_pick_cb, pattern=r"^pcbind_\d+_\d+$"))
 
     # Group media log + reaction-to-reference
     app.add_handler(MessageHandler(
-        (filters.PHOTO | filters.Document.ALL) & filters.ChatType.GROUPS, group_media_log), group=1)
+        (filters.PHOTO | filters.VIDEO | filters.Document.ALL) & filters.ChatType.GROUPS, group_media_log), group=1)
     app.add_handler(MessageReactionHandler(reaction_ref))
     # File submission -> "which task?" prompt, in its own group too
     app.add_handler(MessageHandler(
         (filters.PHOTO | filters.VIDEO | filters.Document.ALL) & filters.ChatType.GROUPS,
         submit_file_prompt), group=2)
-    app.add_handler(CallbackQueryHandler(subfile_pick_cb, pattern=r"^subfile_\d+_\d+$"))
-    app.add_handler(CallbackQueryHandler(subfile_keep_cb, pattern=r"^sub(ref|new)_\d+$"))
-    app.add_handler(CallbackQueryHandler(subfile_skip_cb, pattern=r"^subskip_\d+$"))
-    app.add_handler(CallbackQueryHandler(subfile_undo_cb, pattern=r"^subundo_\d+$"))
+    app.add_handler(CallbackQueryHandler(file_choice_cb, pattern=r"^fb_(sub|ref|src|no)_\d+$"))
+    app.add_handler(CallbackQueryHandler(stale_file_cb, pattern=r"^sub(file|ref|new|skip|undo)_"))
     # AM review in the group: ✅ / 🔄 buttons + the reply with what to fix
     app.add_handler(CallbackQueryHandler(review_cb, pattern=r"^rv(ok|fix|cli)_\d+$"))
     app.add_handler(CallbackQueryHandler(eta_cb, pattern=r"^eta(now|set)_\d+$"))
